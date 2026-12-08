@@ -12,8 +12,8 @@
 <meta name="apple-mobile-web-app-title" content="Afinador">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="icon" href="icons/icon-192.png">
-<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=Figtree:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap">
@@ -189,6 +189,8 @@ button { cursor: pointer; }
 .stop { border: 1px solid var(--line); background: var(--surface); border-radius: 10px; padding: 7px 12px; font-size: 13px; font-weight: 600; color: var(--muted); }
 
 /* Acordes */
+.chord-insts { grid-template-columns: repeat(2, 1fr); }
+.diagram .d-string.drone { stroke-dasharray: 5 4; }
 .roots {
   display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 3px;
   background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 4px;
@@ -321,6 +323,7 @@ button { cursor: pointer; }
   </div>
 
   <div class="view" id="viewChords" role="tabpanel" aria-labelledby="tabChords" hidden>
+    <nav class="instruments chord-insts" id="chordInsts" aria-label="Instrumento de los acordes"></nav>
     <nav class="roots" id="roots" aria-label="Tónica"></nav>
     <div class="types" id="types" role="group" aria-label="Tipo de acorde"></div>
     <section class="chord-card">
@@ -453,7 +456,7 @@ function detectPitch(buf, sr, minF, maxF) {
 // DSP-END
 
 /* ---------------- Motor de acordes ---------------- */
-/* Motor de acordes: calcula digitaciones tocables para guitarra en afinación estándar. */
+/* Motor de acordes: calcula digitaciones tocables para guitarra (estándar) y banjo (Open G). */
 const STD = [40, 45, 50, 55, 59, 64]; // E2 A2 D3 G3 B3 E4
 const ROOTS = [
   { name: 'C', pc: 0, letter: 0 }, { name: 'C♯', pc: 1, letter: 0 }, { name: 'D', pc: 2, letter: 1 },
@@ -503,6 +506,16 @@ const CANON = {
   sus2: [null,null,'xx0230',null,null,null,null,null,null,'x02200',null,null],
   sus4: [null,null,'xx0233',null,'022200',null,null,'330013',null,'x02230',null,null],
   add9: ['x32033',null,null,null,'024100',null,null,'320203',null,'x02420',null,null]
+};
+// Banjo en Open G, orden en el diagrama: 5ª (corta), 4ª, 3ª, 2ª, 1ª. La 5ª va al aire o no se toca.
+const BANJO_CANON = {
+  M:    { 0: '02012', 2: 'x0234', 4: 'x2102', 5: 'x3213', 7: '00000', 9: 'x2222', 11: 'x4444' },
+  m:    { 2: 'x0233', 4: '02002', 9: 'x2212', 11: 'x4434' },
+  '7':  { 0: '02312', 2: 'x0214', 4: 'x0102', 7: '00003', 11: 'x1201' }
+};
+const CHORD_INSTS = {
+  guitarra: { label: 'Guitarra', tuning: [40, 45, 50, 55, 59, 64], nums: ['6', '5', '4', '3', '2', '1'], canon: CANON, drone: -1, dx: 28 },
+  banjo:    { label: 'Banjo', tuning: [67, 50, 55, 59, 62], nums: ['5', '4', '3', '2', '1'], canon: BANJO_CANON, drone: 0, dx: 32 }
 };
 const parseShape = sh => {
   const out = [];
@@ -580,37 +593,46 @@ function fingering(frets) {
   return { fingers, barre: null, count: plainCount };
 }
 
-function voicings(rootIdx, typeId, max = 4) {
+function voicings(rootIdx, typeId, instId = 'guitarra', max = 4) {
+  const ci = CHORD_INSTS[instId], T = ci.tuning, N = T.length, D = ci.drone, banjo = D >= 0;
   const root = ROOTS[rootIdx], type = TYPES.find(t => t.id === typeId);
   const reqPcs = type.req.map(k => (root.pc + IV[k][0]) % 12);
   const optPcs = (type.opt || []).map(k => (root.pc + IV[k][0]) % 12);
   const allowed = new Set([...reqPcs, ...optPcs]);
-  const minStrings = type.min || 4;
+  let minStrings = banjo ? 4 : (type.min || 4);
   const seen = new Map();
 
-  for (let s = 0; s <= 12; s++) {
-    const opts = STD.map(open => {
-      const o = ['x'];
-      if (allowed.has(open % 12)) o.push(0);
-      for (let f = Math.max(1, s); f <= s + 3; f++) if (allowed.has((open + f) % 12)) o.push(f);
-      return o;
-    });
-    const cur = [];
-    (function rec(i) {
-      if (i === 6) { consider(cur.slice()); return; }
-      for (const o of opts[i]) { cur[i] = o; rec(i + 1); }
-    })(0);
-  }
+  const search = () => {
+    for (let s = 0; s <= 12; s++) {
+      const opts = T.map((open, i) => {
+        // 5ª cuerda del banjo: al aire si su nota está en el acorde; si no, no se toca
+        if (i === D) return [allowed.has(open % 12) ? 0 : 'x'];
+        const o = banjo ? [] : ['x'];
+        if (allowed.has(open % 12)) o.push(0);
+        for (let f = Math.max(1, s); f <= s + 3; f++) if (allowed.has((open + f) % 12)) o.push(f);
+        if (banjo && minStrings < 4) o.push('x');
+        return o;
+      });
+      const cur = [];
+      (function rec(i) {
+        if (i === N) { consider(cur.slice()); return; }
+        for (const o of opts[i]) { cur[i] = o; rec(i + 1); }
+      })(0);
+    }
+  };
+  search();
+  if (banjo && !seen.size) { minStrings = 3; search(); }
 
   function consider(fr) {
     const key = fr.join(',');
     if (seen.has(key)) return;
     const sounding = [];
     fr.forEach((f, i) => { if (f !== 'x') sounding.push(i); });
-    if (sounding.length < minStrings) return;
-    const bass = sounding[0];
-    if ((STD[bass] + fr[bass]) % 12 !== root.pc) return;
-    const pcs = new Set(sounding.map(i => (STD[i] + fr[i]) % 12));
+    const main = sounding.filter(i => i !== D);
+    if (main.length < minStrings) return;
+    const bass = main[0];
+    if (!banjo && (T[bass] + fr[bass]) % 12 !== root.pc) return;
+    const pcs = new Set(sounding.map(i => (T[i] + fr[i]) % 12));
     if (!reqPcs.every(p => pcs.has(p))) return;
     const top = sounding[sounding.length - 1];
     let interior = 0;
@@ -622,13 +644,14 @@ function voicings(rootIdx, typeId, max = 4) {
     const frettedFrets = frets.filter(f => f > 0);
     const minF = frettedFrets.length ? Math.min(...frettedFrets) : 0;
     const maxF = frettedFrets.length ? Math.max(...frettedFrets) : 0;
-    const opens = frets.filter(f => f === 0).length;
+    const opens = frets.filter((f, i) => f === 0 && i !== D).length;
     if (opens && maxF > 4) return; // cuerdas al aire solo con formas en los primeros trastes
     let openInside = 0;
     for (let i = bass + 1; i < top; i++) if (frets[i] === 0 && frets.slice(i + 1).some(f => f > 0) && frets.slice(0, i).some(f => f > 0)) openInside++;
     const missingOpt = optPcs.filter(p => !pcs.has(p)).length;
     let sc = minF * 0.9;
-    sc += bass * 1.0 + interior * 4 + (5 - top) * 1.5;
+    if (banjo) sc += interior * 4 + ((T[bass] + frets[bass]) % 12 !== root.pc ? 0.6 : 0);
+    else sc += bass * 1.0 + interior * 4 + (5 - top) * 1.5;
     sc += fing.barre ? 1.5 : 0;
     sc += fing.count * 0.4;
     sc -= minF <= 4 ? opens * 0.4 : 0;
@@ -640,17 +663,17 @@ function voicings(rootIdx, typeId, max = 4) {
 
   const all = [...seen.values()].sort((a, b) => a.score - b.score);
   const picked = [];
-  const canonShape = CANON[typeId] && CANON[typeId][root.pc];
+  const canonShape = ci.canon[typeId] && ci.canon[typeId][root.pc];
   if (canonShape) {
-    const v = makeEntry(parseShape(canonShape));
+    const v = makeEntry(parseShape(canonShape), D);
     if (v) { v.score = -99; picked.push(v); }
   }
-  if (typeId === '5') {
+  if (typeId === '5' && !banjo) {
     // Acordes de quinta: tónica en la 6ª y en la 5ª cuerda
     const e = (root.pc - 4 + 12) % 12, a = (root.pc - 9 + 12) % 12;
     const shapes = [[e, e + 2, e + 2, -1, -1, -1], [-1, a, a + 2, a + 2, -1, -1]];
     if (e + 12 <= 15) shapes.push([e + 12, e + 14, e + 14, -1, -1, -1]);
-    return shapes.map(makeEntry).filter(Boolean).sort((x, y) => x.minF - y.minF);
+    return shapes.map(f => makeEntry(f, -1)).filter(Boolean).sort((x, y) => x.minF - y.minF);
   }
   for (const v of all) {
     if (picked.length >= max) break;
@@ -666,11 +689,11 @@ function voicings(rootIdx, typeId, max = 4) {
   return first ? [first, ...picked] : picked;
 }
 
-function makeEntry(frets) {
+function makeEntry(frets, drone = -1) {
   const fing = fingering(frets);
   if (!fing) return null;
   const sounding = [];
-  frets.forEach((f, i) => { if (f >= 0) sounding.push(i); });
+  frets.forEach((f, i) => { if (f >= 0 && i !== drone) sounding.push(i); });
   const fr = frets.filter(f => f > 0);
   return { frets, fingers: fing.fingers, barre: fing.barre, minF: fr.length ? Math.min(...fr) : 0,
     maxF: fr.length ? Math.max(...fr) : 0, bass: sounding[0], score: 0, sounding };
@@ -690,12 +713,13 @@ const state = {
   view: saved.view === 'chords' ? 'chords' : 'tuner',
   chordRoot: (saved.chordRoot >= 0 && saved.chordRoot < 12) ? saved.chordRoot : 0,
   chordType: TYPES.some(t => t.id === saved.chordType) ? saved.chordType : 'M',
+  chordInst: CHORD_INSTS[saved.chordInst] ? saved.chordInst : 'guitarra',
   pos: 0,
   selected: 0,      // cuerda elegida en modo manual
   active: -1,       // cuerda que se está midiendo
   tuned: new Set()
 };
-const persist = () => store.set('afinador.state', { inst: state.inst, tuning: state.tuning, a4: state.a4, auto: state.auto, view: state.view, chordRoot: state.chordRoot, chordType: state.chordType });
+const persist = () => store.set('afinador.state', { inst: state.inst, tuning: state.tuning, a4: state.a4, auto: state.auto, view: state.view, chordRoot: state.chordRoot, chordType: state.chordType, chordInst: state.chordInst });
 
 const inst = () => INSTRUMENTS[state.inst];
 const tuning = () => inst().tunings.find(t => t.id === state.tuning) || inst().tunings[0];
@@ -978,12 +1002,18 @@ $('tabChords').addEventListener('click', () => { state.view = 'chords'; persist(
 /* ---------------- Acordes ---------------- */
 const voicingCache = new Map();
 function getVoicings() {
-  const k = state.chordRoot + '|' + state.chordType;
-  if (!voicingCache.has(k)) voicingCache.set(k, voicings(state.chordRoot, state.chordType));
+  const k = state.chordInst + '|' + state.chordRoot + '|' + state.chordType;
+  if (!voicingCache.has(k)) voicingCache.set(k, voicings(state.chordRoot, state.chordType, state.chordInst));
   return voicingCache.get(k);
 }
 (function buildPickers() {
-  const roots = $('roots'), types = $('types');
+  const roots = $('roots'), types = $('types'), insts = $('chordInsts');
+  Object.entries(CHORD_INSTS).forEach(([id, c]) => {
+    const b = document.createElement('button');
+    b.textContent = c.label; b.dataset.id = id;
+    b.addEventListener('click', () => { state.chordInst = id; state.pos = 0; persist(); renderChords(); });
+    insts.appendChild(b);
+  });
   ROOTS.forEach((r, i) => {
     const b = document.createElement('button');
     b.textContent = r.name;
@@ -999,6 +1029,7 @@ function getVoicings() {
 })();
 
 function renderChords() {
+  [...$('chordInsts').children].forEach(b => b.setAttribute('aria-pressed', String(b.dataset.id === state.chordInst)));
   [...$('roots').children].forEach((b, i) => b.setAttribute('aria-pressed', String(i === state.chordRoot)));
   [...$('types').children].forEach(b => b.setAttribute('aria-pressed', String(b.dataset.id === state.chordType)));
   const info = chordInfo(state.chordRoot, state.chordType);
@@ -1018,7 +1049,9 @@ function renderChordMsg() {
   const m = $('chordMsg');
   const t = INSTRUMENTS.guitarra.tunings.find(x => x.id === (state.inst === 'guitarra' ? state.tuning : 'estandar'));
   m.className = 'chord-msg';
-  if (!t || t.id === 'estandar') {
+  if (state.chordInst === 'banjo') {
+    m.textContent = 'Banjo en Open G (g D G B D). La 5ª cuerda (punteada) va al aire cuando su G está en el acorde; × significa que conviene no tocarla. La tónica va en color.';
+  } else if (!t || t.id === 'estandar') {
     m.textContent = 'Posiciones para afinación estándar (E A D G B E). La tónica va en color.';
   } else if (t.id === 'medio' || t.id === 'tono') {
     m.classList.add('warn');
@@ -1032,19 +1065,19 @@ function renderChordMsg() {
 function drawDiagram(v, info) {
   const svg = $('diagram');
   if (!v) { svg.innerHTML = ''; return; }
-  const X0 = 52, DX = 28, Y0 = 58, DY = 40, ROWS = 5;
+  const ci = CHORD_INSTS[state.chordInst], T = ci.tuning, N = T.length;
+  const DX = ci.dx, X0 = 122 - (N - 1) * DX / 2, Y0 = 58, DY = 40, ROWS = 5;
   const xs = i => X0 + i * DX;
-  const fretted = v.frets.filter(f => f > 0);
-  const hasOpen = v.frets.some(f => f === 0);
+  const hasOpen = v.frets.some((f, i) => f === 0 && i !== ci.drone);
   const base = (v.maxF <= 5 && (v.minF <= 2 || hasOpen)) ? 1 : v.minF;
   const rootPc = ROOTS[state.chordRoot].pc;
   const spelled = {};
   const type = TYPES.find(t => t.id === state.chordType);
   [...type.req, ...(type.opt || [])].forEach(k => { spelled[(rootPc + IV[k][0]) % 12] = spell(ROOTS[state.chordRoot], k); });
   let h = '';
-  for (let r = 0; r <= ROWS; r++) h += `<line class="d-fret" x1="${xs(0)}" y1="${Y0 + r * DY}" x2="${xs(5)}" y2="${Y0 + r * DY}"/>`;
-  for (let i = 0; i < 6; i++) h += `<line class="d-string" x1="${xs(i)}" y1="${Y0}" x2="${xs(i)}" y2="${Y0 + ROWS * DY}"/>`;
-  if (base === 1) h += `<rect class="d-nut" x="${xs(0) - 1}" y="${Y0 - 6}" width="${xs(5) - xs(0) + 2}" height="7" rx="1.5"/>`;
+  for (let r = 0; r <= ROWS; r++) h += `<line class="d-fret" x1="${xs(0)}" y1="${Y0 + r * DY}" x2="${xs(N - 1)}" y2="${Y0 + r * DY}"/>`;
+  for (let i = 0; i < N; i++) h += `<line class="d-string${i === ci.drone ? ' drone' : ''}" x1="${xs(i)}" y1="${Y0}" x2="${xs(i)}" y2="${Y0 + ROWS * DY}"/>`;
+  if (base === 1) h += `<rect class="d-nut" x="${xs(0) - 1}" y="${Y0 - 6}" width="${xs(N - 1) - xs(0) + 2}" height="7" rx="1.5"/>`;
   else h += `<text class="d-base" x="${xs(0) - 14}" y="${Y0 + DY / 2 + 2}">${base}</text><text class="d-base-u" x="${xs(0) - 14}" y="${Y0 + DY / 2 + 15}">traste</text>`;
   const cy = f => Y0 + (f - base) * DY + DY / 2;
   if (v.barre) {
@@ -1053,7 +1086,7 @@ function drawDiagram(v, info) {
     h += `<text class="d-fing" x="${xs(b.from)}" y="${cy(b.fret) + 5}">1</text>`;
   }
   v.frets.forEach((f, i) => {
-    const pc = f >= 0 ? (STD[i] + f) % 12 : -1;
+    const pc = f >= 0 ? (T[i] + f) % 12 : -1;
     const isRoot = pc === rootPc;
     if (f < 0) h += `<text class="d-mute" x="${xs(i)}" y="${Y0 - 16}">×</text>`;
     else if (f === 0) h += `<circle class="d-open${isRoot ? ' root' : ''}" cx="${xs(i)}" cy="${Y0 - 22}" r="7"/>`;
@@ -1067,7 +1100,7 @@ function drawDiagram(v, info) {
     if (f >= 0) h += `<text class="d-note${isRoot ? ' root' : ''}" x="${xs(i)}" y="${Y0 + ROWS * DY + 22}">${spelled[pc] || ''}</text>`;
   });
   svg.innerHTML = h;
-  const desc = v.frets.map((f, i) => `cuerda ${6 - i}: ${f < 0 ? 'no se toca' : f === 0 ? 'al aire' : 'traste ' + f}`).join(', ');
+  const desc = v.frets.map((f, i) => `cuerda ${ci.nums[i]}: ${f < 0 ? 'no se toca' : f === 0 ? 'al aire' : 'traste ' + f}`).join(', ');
   svg.setAttribute('aria-label', `${info.name}. ${desc}`);
 }
 
@@ -1098,9 +1131,14 @@ function strum() {
   const sr = playCtx.sampleRate, dur = 2.6, gap = 0.04;
   const out = new Float32Array(Math.floor(sr * (dur + gap * 6)));
   let k = 0;
-  v.frets.forEach((f, i) => {
+  const ci = CHORD_INSTS[state.chordInst];
+  // en el banjo la 5ª cuerda suena al final, como el pulgar
+  const order = v.frets.map((_, i) => i);
+  if (ci.drone >= 0) order.push(order.splice(ci.drone, 1)[0]);
+  order.forEach(i => {
+    const f = v.frets[i];
     if (f < 0) return;
-    const freq = state.a4 * Math.pow(2, (STD[i] + f - 69) / 12);
+    const freq = state.a4 * Math.pow(2, (ci.tuning[i] + f - 69) / 12);
     const D = sr / freq, N0 = Math.floor(D), w = D - N0;
     const off = Math.floor(k * gap * sr); k++;
     const len = Math.floor(sr * dur);
